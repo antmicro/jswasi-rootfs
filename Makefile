@@ -27,9 +27,12 @@ define to_pkg_var
 $(subst -,_,$(call uppercase,$(1)))
 endef
 
-ALL_PACKAGE_PATHS := $(shell find $(PACKAGE_DIR) $(PACKAGE_EXTERNAL) -maxdepth 2 -mindepth 1 -type d -print)
+# Packages may have subdirectories with their files, so a package is a directory with a makefile of the same name
+ALL_PACKAGE_DIRS := $(shell find $(PACKAGE_DIR) $(PACKAGE_EXTERNAL) -maxdepth 2 -mindepth 1 -type d -print)
+ALL_PACKAGE_PATHS := $(foreach dir,$(ALL_PACKAGE_DIRS),$(if $(wildcard $(dir)/$(notdir $(dir)).mk),$(dir)))
 $(foreach pkg,$(ALL_PACKAGE_PATHS),$(eval $(call PACKAGE_COMMON,$(pkg))))
-PACKAGES ?= $(PACKAGES_ALL)
+# Packages from PACKAGES_OPTIONAL are built only if they are listed in PACKAGES
+PACKAGES ?= $(filter-out $(PACKAGES_OPTIONAL),$(PACKAGES_ALL))
 PACKAGES_UPPERCASE := $(foreach pkg,$(PACKAGES),$(call to_pkg_var,$(pkg)))
 CLEAN_PACKAGES := $(addprefix clean_pkg_,$(PACKAGES))
 

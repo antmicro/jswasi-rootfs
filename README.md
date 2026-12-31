@@ -36,6 +36,23 @@ make PACKAGES="coreutils wasibox wash" build
 ```
 > **Note:** If a package has dependencies not listed in `PACKAGES`, those dependencies will still be built to ensure a valid rootfs.
 
+### BusyBox
+
+The `busybox` package contains a shell with job control, an init system and about 80 basic tools in a file of 530 kB.
+It is optional, so it is not built by default. Build a system that uses it instead of `wasibox`, `wash` and `coreutils` with:
+```bash
+make PACKAGES="busybox jswasi" JSWASI_INSTALL_SYSCALLS_TEST=0 build
+```
+Other packages may be added to the list. Rust is not needed for these two if `JSWASI_INSTALL_SYSCALLS_TEST` is `0`.
+
+| **Variable**                | **Default**         | **Description**                                                                                     |
+| --------------------------- | ------------------- | --------------------------------------------------------------------------------------------------- |
+| `BUSYBOX_CONFIGS`           | `small medium init` | Configuration fragments from `package/busybox` or paths to other ones.                              |
+| `BUSYBOX_INSTALL_SYMLINKS`  | `1`                 | Install a link for each tool. Links of other packages, for instance `coreutils`, have priority.     |
+| `BUSYBOX_INSTALL_INIT`      | `1`                 | Use BusyBox as the init system: install `/etc/inittab`, `/etc/init.d/rcS` and the kernel configuration. |
+
+To run commands when the system starts, add scripts with names that start with `S` to `/etc/init.d`.
+
 ## Cleaning
 
 The project provides granular control over cleaning build artifacts.

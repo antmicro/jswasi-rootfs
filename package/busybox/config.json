@@ -1,0 +1,15 @@
+{
+  "init": "/sbin/init",
+  "initArgs": ["init"],
+  "initPid": 1,
+  "console": "/dev/ttyH0",
+  "rootfs": "./resources/rootfs.tar.gz",
+  "mountConfig": {
+    "fsType": "fsa",
+    "opts": {
+      "name": "busybox",
+      "keepMetadata": "true",
+      "create": "true"
+    }
+  }
+}

@@ -1,0 +1,4 @@
+# TERMINAL::ACTION:COMMAND, see init in BusyBox. No terminal: that of init (`console` of the kernel).
+::sysinit:/etc/init.d/rcS
+::respawn:-/bin/sh
+::ctrlaltdel:/sbin/reboot
