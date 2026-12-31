@@ -1,0 +1,592 @@
+Adapt bash to WebAssembly
+
+A child can not return from fork(), because its stack is empty. Start it in the
+function that called make_child() with the values that the parent has saved.
+
+Call cleanup functions with their real types and get the environment without
+the third argument of main().
+
+--- a/execute_cmd.c
++++ b/execute_cmd.c
+@@ -569,6 +569,12 @@ async_redirect_stdin ()
+    EXECUTION_SUCCESS or EXECUTION_FAILURE are the only possible
+    return values.  Executing a command with nothing in it returns
+    EXECUTION_SUCCESS. */
++static void
++resume_command_internal ()
++{
++  execute_command_internal ((COMMAND *)NULL, 0, NO_PIPE, NO_PIPE, (struct fd_bitmap *)NULL);
++}
++
+ int
+ execute_command_internal (command, asynchronous, pipe_in, pipe_out,
+ 			  fds_to_close)
+@@ -586,6 +592,15 @@ execute_command_internal (command, async
+   volatile void *ofifo_list;
+ #endif
+ 
++  static struct {
++    COMMAND *command;
++    int asynchronous, pipe_in, pipe_out, user_subshell;
++    struct fd_bitmap *fds_to_close;
++  } saved;
++
++  if (fork_resuming)
++    goto child;
++
+   if (breaking || continuing)
+     return (last_command_exit_value);
+   if (read_but_dont_execute)
+@@ -651,8 +666,29 @@ execute_command_internal (command, async
+ 	/* Otherwise we defer setting line_number */
+       tcmd = make_command_string (command);
+       fork_flags = asynchronous ? FORK_ASYNC : 0;
++      saved.command = command;
++      saved.asynchronous = asynchronous;
++      saved.pipe_in = pipe_in;
++      saved.pipe_out = pipe_out;
++      saved.user_subshell = user_subshell;
++      saved.fds_to_close = fds_to_close;
++      FORK_RESUME (resume_command_internal);
+       paren_pid = make_child (p = savestring (tcmd), fork_flags);
+ 
++child:
++      if (fork_resuming)
++	{
++	  fork_resuming = 0;
++	  command = saved.command;
++	  asynchronous = saved.asynchronous;
++	  pipe_in = saved.pipe_in;
++	  pipe_out = saved.pipe_out;
++	  user_subshell = saved.user_subshell;
++	  fds_to_close = saved.fds_to_close;
++	  paren_pid = 0;
++	  p = (char *)NULL;
++	}
++
+       if (user_subshell && signal_is_trapped (ERROR_TRAP) && 
+ 	  signal_in_progress (DEBUG_TRAP) == 0 && running_trap == 0)
+ 	{
+@@ -2374,6 +2410,14 @@ coproc_unsetvars (cp)
+   free (namevar);
+ }
+ 
++static int execute_coproc PARAMS((COMMAND *, int, int, struct fd_bitmap *));
++
++static void
++resume_coproc ()
++{
++  execute_coproc ((COMMAND *)NULL, NO_PIPE, NO_PIPE, (struct fd_bitmap *)NULL);
++}
++
+ static int
+ execute_coproc (command, pipe_in, pipe_out, fds_to_close)
+      COMMAND *command;
+@@ -2385,6 +2429,15 @@ execute_coproc (command, pipe_in, pipe_o
+   Coproc *cp;
+   char *tcmd, *p, *name;
+   sigset_t set, oset;
++  static struct {
++    COMMAND *command;
++    int rpipe[2], wpipe[2];
++    struct fd_bitmap *fds_to_close;
++    sigset_t oset;
++  } saved;
++
++  if (fork_resuming)
++    goto child;
+ 
+   /* XXX -- can be removed after changes to handle multiple coprocs */
+ #if !MULTIPLE_COPROCS
+@@ -2418,8 +2471,31 @@ execute_coproc (command, pipe_in, pipe_o
+ 
+   BLOCK_SIGNAL (SIGCHLD, set, oset);
+ 
++  saved.command = command;
++  saved.rpipe[0] = rpipe[0];
++  saved.rpipe[1] = rpipe[1];
++  saved.wpipe[0] = wpipe[0];
++  saved.wpipe[1] = wpipe[1];
++  saved.fds_to_close = fds_to_close;
++  saved.oset = oset;
++  FORK_RESUME (resume_coproc);
+   coproc_pid = make_child (p = savestring (tcmd), FORK_ASYNC);
+ 
++child:
++  if (fork_resuming)
++    {
++      fork_resuming = 0;
++      command = saved.command;
++      rpipe[0] = saved.rpipe[0];
++      rpipe[1] = saved.rpipe[1];
++      wpipe[0] = saved.wpipe[0];
++      wpipe[1] = saved.wpipe[1];
++      fds_to_close = saved.fds_to_close;
++      oset = saved.oset;
++      coproc_pid = 0;
++      p = (char *)NULL;
++    }
++
+   if (coproc_pid == 0)
+     {
+       close (rpipe[0]);
+@@ -4083,6 +4159,12 @@ bind_lastarg (arg)
+ /* Execute a null command.  Fork a subshell if the command uses pipes or is
+    to be run asynchronously.  This handles all the side effects that are
+    supposed to take place. */
++static void
++resume_null_command ()
++{
++  execute_null_command ((REDIRECT *)NULL, NO_PIPE, NO_PIPE, 0);
++}
++
+ static int
+ execute_null_command (redirects, pipe_in, pipe_out, async)
+      REDIRECT *redirects;
+@@ -4091,6 +4173,13 @@ execute_null_command (redirects, pipe_in
+   int r;
+   int forcefork, fork_flags;
+   REDIRECT *rd;
++  static struct {
++    REDIRECT *redirects;
++    int pipe_in, pipe_out, async;
++  } saved;
++
++  if (fork_resuming)
++    goto child;
+ 
+   for (forcefork = 0, rd = redirects; rd; rd = rd->next)
+     {
+@@ -4104,8 +4193,20 @@ execute_null_command (redirects, pipe_in
+       /* We have a null command, but we really want a subshell to take
+ 	 care of it.  Just fork, do piping and redirections, and exit. */
+       fork_flags = async ? FORK_ASYNC : 0;
+-      if (make_child ((char *)NULL, fork_flags) == 0)
+-	{
++      saved.redirects = redirects;
++      saved.pipe_in = pipe_in;
++      saved.pipe_out = pipe_out;
++      saved.async = async;
++      FORK_RESUME (resume_null_command);
++child:
++      if (fork_resuming || make_child ((char *)NULL, fork_flags) == 0)
++	{
++	  fork_resuming = 0;
++	  redirects = saved.redirects;
++	  pipe_in = saved.pipe_in;
++	  pipe_out = saved.pipe_out;
++	  async = saved.async;
++
+ 	  /* Cancel traps, in trap.c. */
+ 	  restore_original_signals ();		/* XXX */
+ 
+@@ -4351,6 +4452,12 @@ is_dirname (pathname)
+ /* The meaty part of all the executions.  We have to start hacking the
+    real execution of commands here.  Fork a process, set things up,
+    execute the command. */
++static void
++resume_simple_command ()
++{
++  execute_simple_command ((SIMPLE_COM *)NULL, NO_PIPE, NO_PIPE, 0, (struct fd_bitmap *)NULL);
++}
++
+ static int
+ execute_simple_command (simple_command, pipe_in, pipe_out, async, fds_to_close)
+      SIMPLE_COM *simple_command;
+@@ -4365,11 +4472,20 @@ execute_simple_command (simple_command,
+   sh_builtin_func_t *builtin;
+   SHELL_VAR *func;
+   volatile int old_builtin, old_command_builtin;
++  static struct {
++    SIMPLE_COM *simple_command;
++    int pipe_in, pipe_out, async, cmdflags, first_word_quoted;
++    struct fd_bitmap *fds_to_close;
++    pid_t old_last_async_pid;
++  } saved;
+ 
+   result = EXECUTION_SUCCESS;
+   special_builtin_failed = builtin_is_special = 0;
+   command_line = (char *)0;
+ 
++  if (fork_resuming)
++    goto child;
++
+   QUIT;
+ 
+   /* If we're in a function, update the line number information. */
+@@ -4440,8 +4556,31 @@ execute_simple_command (simple_command,
+       /* Don't let a DEBUG trap overwrite the command string to be saved with
+ 	 the process/job associated with this child. */
+       fork_flags = async ? FORK_ASYNC : 0;
+-      if (make_child (p = savestring (the_printed_command_except_trap), fork_flags) == 0)
+-	{
++      saved.simple_command = simple_command;
++      saved.pipe_in = pipe_in;
++      saved.pipe_out = pipe_out;
++      saved.async = async;
++      saved.cmdflags = cmdflags;
++      saved.first_word_quoted = first_word_quoted;
++      saved.fds_to_close = fds_to_close;
++      saved.old_last_async_pid = old_last_async_pid;
++      FORK_RESUME (resume_simple_command);
++child:
++      if (fork_resuming || make_child (p = savestring (the_printed_command_except_trap), fork_flags) == 0)
++	{
++	  fork_resuming = 0;
++	  simple_command = saved.simple_command;
++	  pipe_in = saved.pipe_in;
++	  pipe_out = saved.pipe_out;
++	  async = saved.async;
++	  cmdflags = saved.cmdflags;
++	  first_word_quoted = saved.first_word_quoted;
++	  fds_to_close = saved.fds_to_close;
++	  old_last_async_pid = saved.old_last_async_pid;
++	  dofork = 1;
++	  words = (WORD_LIST *)NULL;
++	  lastarg = (char *)NULL;
++
+ 	  already_forked = 1;
+ 	  cmdflags |= CMD_NO_FORK;
+ 
+@@ -5582,6 +5721,13 @@ setup_async_signals ()
+ #  define NOTFOUND_HOOK "command_not_found_handle"
+ #endif
+ 
++static void
++resume_disk_command ()
++{
++  execute_disk_command ((WORD_LIST *)NULL, (REDIRECT *)NULL, (char *)NULL,
++			NO_PIPE, NO_PIPE, 0, (struct fd_bitmap *)NULL, 0);
++}
++
+ static int
+ execute_disk_command (words, redirects, command_line, pipe_in, pipe_out,
+ 		      async, fds_to_close, cmdflags)
+@@ -5598,6 +5744,17 @@ execute_disk_command (words, redirects,
+   SHELL_VAR *hookf;
+   WORD_LIST *wl;
+ 
++  static struct {
++    WORD_LIST *words;
++    REDIRECT *redirects;
++    char *command_line, *command;
++    int pipe_in, pipe_out, async, cmdflags;
++    struct fd_bitmap *fds_to_close;
++  } saved;
++
++  if (fork_resuming)
++    goto child;
++
+   stdpath = (cmdflags & CMD_STDPATH);	/* use command -p path */
+   nofork = (cmdflags & CMD_NO_FORK);	/* Don't fork, just exec, if no pipes */
+   pathname = words->word->word;
+@@ -5649,9 +5806,37 @@ execute_disk_command (words, redirects,
+   else
+     {
+       fork_flags = async ? FORK_ASYNC : 0;
++      saved.words = words;
++      saved.redirects = redirects;
++      saved.command_line = command_line;
++      saved.command = command;
++      saved.pipe_in = pipe_in;
++      saved.pipe_out = pipe_out;
++      saved.async = async;
++      saved.cmdflags = cmdflags;
++      saved.fds_to_close = fds_to_close;
++      FORK_RESUME (resume_disk_command);
+       pid = make_child (p = savestring (command_line), fork_flags);
+     }
+ 
++child:
++  if (fork_resuming)
++    {
++      fork_resuming = 0;
++      words = saved.words;
++      redirects = saved.redirects;
++      command_line = saved.command_line;
++      command = saved.command;
++      pipe_in = saved.pipe_in;
++      pipe_out = saved.pipe_out;
++      async = saved.async;
++      cmdflags = saved.cmdflags;
++      fds_to_close = saved.fds_to_close;
++      pathname = words->word->word;
++      nofork = 0;
++      pid = 0;
++    }
++
+   if (pid == 0)
+     {
+       int old_interactive;
+--- a/jobs.c
++++ b/jobs.c
+@@ -2117,16 +2117,58 @@ list_all_jobs (format)
+    COMMAND is just for remembering the name of the command; we don't do
+    anything else with it.  ASYNC_P says what to do with the tty.  If
+    non-zero, then don't give it away. */
++int fork_resuming;
++void (*fork_resume) PARAMS((void));
++
++extern pid_t wasi_posix_fork (void (*) (void *), void *);
++extern int main (int, char **);
++extern procenv_t subshell_top_level, return_catch;
++extern int subshell_argc, return_catch_flag, return_catch_value;
++extern char **subshell_argv, **subshell_envp, **environ;
++
++/* The child starts here.  It has all data of the parent, but jumps to the
++   functions of the parent have to end here. */
++static void
++fork_child (ignored)
++     void *ignored;
++{
++  if (setjmp_nosigs (top_level))
++    exit (last_command_exit_value);
++  if (setjmp_nosigs (subshell_top_level))	/* a script without #! */
++    {
++      environ = subshell_envp;
++      exit (main (subshell_argc, subshell_argv));
++    }
++  if (return_catch_flag && setjmp_nosigs (return_catch))
++    exit (return_catch_value);
++
++  fork_resuming = 1;
++  make_child ((char *)NULL, 0);		/* its second part, for the child */
++  (*fork_resume) ();
++  exit (last_command_exit_value);
++}
++
+ pid_t
+ make_child (command, flags)
+      char *command;
+      int flags;
+ {
++  static int saved_flags;
+   int async_p, forksleep;
+   sigset_t set, oset, termset, chldset, oset_copy;
+   pid_t pid;
+   SigHandler *oterm;
+ 
++  if (fork_resuming)
++    {
++      flags = saved_flags;
++      async_p = (flags & FORK_ASYNC);
++      command = (char *)NULL;
++      pid = 0;
++      goto child;
++    }
++  saved_flags = flags;
++
+   sigemptyset (&oset_copy);
+   sigprocmask (SIG_BLOCK, (sigset_t *)NULL, &oset_copy);
+   sigaddset (&oset_copy, SIGTERM);
+@@ -2161,7 +2203,7 @@ make_child (command, flags)
+ #endif /* BUFFERED_INPUT */
+ 
+   /* Create the child, handle severe errors.  Retry on EAGAIN. */
+-  while ((pid = fork ()) < 0 && errno == EAGAIN && forksleep < FORKSLEEP_MAX)
++  while ((pid = wasi_posix_fork (fork_child, (void *)NULL)) < 0 && errno == EAGAIN && forksleep < FORKSLEEP_MAX)
+     {
+       /* bash-4.2 */
+       /* keep SIGTERM blocked until we reset the handler to SIG_IGN */
+@@ -2200,6 +2242,8 @@ make_child (command, flags)
+       throw_to_top_level ();	/* Reset signals, etc. */
+     }
+ 
++child:
++
+   if (pid == 0)
+     {
+       /* In the child.  Give this child the right process group, set the
+--- a/jobs.h
++++ b/jobs.h
+@@ -322,4 +322,13 @@ extern void debug_print_pgrps (void);
+ 
+ extern int job_control;		/* set to 0 in nojobs.c */
+ 
++/* A child can not return from fork() in WebAssembly, because its stack is
++   empty.  It starts again in the function that called make_child(), which
++   continues at the label `child'.  Such a function first saves its variables
++   that the child needs in static storage and calls FORK_RESUME with a
++   function that calls it.  The values of its arguments are ignored then. */
++extern int fork_resuming;
++extern void (*fork_resume) PARAMS((void));
++#define FORK_RESUME(function) (fork_resume = (function))
++
+ #endif /* _JOBS_H_ */
+--- a/shell.c
++++ b/shell.c
+@@ -379,11 +379,11 @@ main (argc, argv, env)
+ #endif
+   volatile int locally_skip_execution;
+   volatile int arg_index, top_level_arg_index;
+-#ifdef __OPENNT
++#if defined (NO_MAIN_ENV_ARG)
+   char **env;
+ 
+   env = environ;
+-#endif /* __OPENNT */
++#endif /* NO_MAIN_ENV_ARG */
+ 
+   USE_VAR(argc);
+   USE_VAR(argv);
+--- a/subst.c
++++ b/subst.c
+@@ -6480,6 +6480,14 @@ make_dev_fd_filename (fd)
+    writing or use the write end of the pipe in the child, and dup that
+    file descriptor to fd 1 in the child.  The parent does the opposite. */
+ 
++static char *process_substitute PARAMS((char *, int));
++
++static void
++resume_process_substitute ()
++{
++  process_substitute ((char *)NULL, 0);
++}
++
+ static char *
+ process_substitute (string, open_for_read_in_child)
+      char *string;
+@@ -6496,6 +6504,15 @@ process_substitute (string, open_for_rea
+   pid_t old_pipeline_pgrp;
+ #endif
+ 
++  static struct {
++    char *string, *pathname;
++    int open_for_read_in_child, parent_pipe_fd, child_pipe_fd;
++    pid_t old_pipeline_pgrp;
++  } saved;
++
++  if (fork_resuming)
++    goto child;
++
+   if (!string || !*string || wordexp_only)
+     return ((char *)NULL);
+ 
+@@ -6533,7 +6550,27 @@ process_substitute (string, open_for_rea
+   save_pipeline (1);
+ #endif /* JOB_CONTROL */
+ 
++  saved.string = string;
++  saved.pathname = pathname;
++  saved.open_for_read_in_child = open_for_read_in_child;
++  saved.parent_pipe_fd = parent_pipe_fd;
++  saved.child_pipe_fd = child_pipe_fd;
++  saved.old_pipeline_pgrp = old_pipeline_pgrp;
++  FORK_RESUME (resume_process_substitute);
+   pid = make_child ((char *)NULL, FORK_ASYNC);
++
++child:
++  if (fork_resuming)
++    {
++      fork_resuming = 0;
++      string = saved.string;
++      pathname = saved.pathname;
++      open_for_read_in_child = saved.open_for_read_in_child;
++      parent_pipe_fd = saved.parent_pipe_fd;
++      child_pipe_fd = saved.child_pipe_fd;
++      old_pipeline_pgrp = saved.old_pipeline_pgrp;
++      pid = 0;
++    }
+   if (pid == 0)
+     {
+ #if 0
+@@ -6915,6 +6952,12 @@ read_comsub (fd, quoted, flags, rflag)
+ 
+ /* Perform command substitution on STRING.  This returns a WORD_DESC * with the
+    contained string possibly quoted. */
++static void
++resume_command_substitute ()
++{
++  command_substitute ((char *)NULL, 0, 0);
++}
++
+ WORD_DESC *
+ command_substitute (string, quoted, flags)
+      char *string;
+@@ -6927,6 +6970,15 @@ command_substitute (string, quoted, flag
+   WORD_DESC *ret;
+   sigset_t set, oset;
+ 
++  static struct {
++    char *string;
++    int quoted, flags, pflags, fildes[2];
++    pid_t old_async_pid, old_pipeline_pgrp;
++  } saved;
++
++  if (fork_resuming)
++    goto child;
++
+   istring = (char *)NULL;
+ 
+   /* Don't fork () if there is no need to.  In the case of no command to
+@@ -7006,7 +7058,31 @@ command_substitute (string, quoted, flag
+ 
+   old_async_pid = last_asynchronous_pid;
+   fork_flags = (subshell_environment&SUBSHELL_ASYNC) ? FORK_ASYNC : 0;
++  saved.string = string;
++  saved.quoted = quoted;
++  saved.flags = flags;
++  saved.pflags = pflags;
++  saved.fildes[0] = fildes[0];
++  saved.fildes[1] = fildes[1];
++  saved.old_async_pid = old_async_pid;
++  saved.old_pipeline_pgrp = old_pipeline_pgrp;
++  FORK_RESUME (resume_command_substitute);
+   pid = make_child ((char *)NULL, fork_flags|FORK_NOTERM);
++
++child:
++  if (fork_resuming)
++    {
++      fork_resuming = 0;
++      string = saved.string;
++      quoted = saved.quoted;
++      flags = saved.flags;
++      pflags = saved.pflags;
++      fildes[0] = saved.fildes[0];
++      fildes[1] = saved.fildes[1];
++      old_async_pid = saved.old_async_pid;
++      old_pipeline_pgrp = saved.old_pipeline_pgrp;
++      pid = 0;
++    }
+   last_asynchronous_pid = old_async_pid;
+ 
+   if (pid == 0)
+--- a/unwind_prot.c
++++ b/unwind_prot.c
+@@ -108,6 +108,27 @@ uwp_init ()
+   ocache_create (uwcache, UNWIND_ELT, UWCACHESIZE);
+ }
+ 
++/* Call a cleanup function.  They have different numbers of arguments and types
++   of results, and a call through a pointer of a wrong type is an error in
++   WebAssembly. */
++#define HAS_TYPE(function, type) \
++  __builtin_wasm_test_function_pointer_signature ((type)(function))
++
++__attribute__ ((target ("gc"))) static void
++call_cleanup (cleanup, arg)
++     Function *cleanup;
++     char *arg;
++{
++  if (HAS_TYPE (cleanup, void (*) (char *)))
++    (*(void (*) (char *))cleanup) (arg);
++  else if (HAS_TYPE (cleanup, int (*) (char *)))
++    (*(int (*) (char *))cleanup) (arg);
++  else if (HAS_TYPE (cleanup, void (*) (void)))
++    (*(void (*) (void))cleanup) ();
++  else
++    (*(int (*) (void))cleanup) ();
++}
++
+ /* Run a function without interrupts.  This relies on the fact that the
+    FUNCTION cannot call QUIT (). */
+ static void
+@@ -323,7 +344,7 @@ unwind_frame_run_internal (tag, ignore)
+ 	  if (elt->head.cleanup == (Function *) restore_variable)
+ 	    restore_variable (&elt->sv.v);
+ 	  else
+-	    (*(elt->head.cleanup)) (elt->arg.v);
++	    call_cleanup (elt->head.cleanup, elt->arg.v);
+ 	}
+ 
+       uwpfree (elt);
